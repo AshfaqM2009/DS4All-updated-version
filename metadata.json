@@ -1,0 +1,6 @@
+{
+  "name": "DS4All — Data Science 4 All",
+  "description": "An interactive tech career simulator and practice studio for mastering SQL, Data Science, Cybersecurity, and Software Engineering.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
