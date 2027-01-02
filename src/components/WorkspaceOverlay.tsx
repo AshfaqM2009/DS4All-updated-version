@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Lightbulb,
+  Lock,
   Play,
   XCircle,
 } from 'lucide-react';
@@ -18,10 +19,16 @@ import {
   type TrackId,
 } from '../data/practiceData';
 import type {ThemeMode} from '../hooks/useTheme';
+import {
+  analyzeSqlError,
+  type SmartErrorDiagnostic,
+} from '../lib/sqlErrorAnalyzer';
 import {Ds4AllLogo} from './Ds4AllLogo';
 import {ThemeToggle} from './ThemeToggle';
 
 export type WorkspaceSection = 'cases' | 'drills';
+
+type ActiveHintPanel = 0 | 1 | 2 | 3 | 'solution';
 
 interface WorkspaceOverlayProps {
   initialSection: WorkspaceSection;
@@ -30,11 +37,17 @@ interface WorkspaceOverlayProps {
   solvedCaseIds: string[];
   solvedDrillIds: string[];
   openedHints: Record<string, 1 | 2 | 3>;
+  wrongAttempts: Record<string, number>;
+  lastAttempts: Record<string, string>;
+  needsReviewIds: string[];
   theme: ThemeMode;
   onToggleTheme: () => void;
   onSolveCase: (caseId: string) => void;
   onSolveDrill: (drillId: string) => void;
   onRecordHint: (itemId: string, step: 1 | 2 | 3) => void;
+  onRecordWrongAttempt: (itemId: string, normalizedCode: string) => void;
+  onMarkNeedsReview: (itemId: string) => void;
+  onClearNeedsReview: (itemId: string) => void;
   onResetProgress: () => void;
   onClose: () => void;
 }
@@ -46,11 +59,17 @@ export function WorkspaceOverlay({
   solvedCaseIds,
   solvedDrillIds,
   openedHints,
+  wrongAttempts,
+  lastAttempts,
+  needsReviewIds,
   theme,
   onToggleTheme,
   onSolveCase,
   onSolveDrill,
   onRecordHint,
+  onRecordWrongAttempt,
+  onMarkNeedsReview,
+  onClearNeedsReview,
   onResetProgress,
   onClose,
 }: WorkspaceOverlayProps) {
@@ -65,18 +84,16 @@ export function WorkspaceOverlay({
   });
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [conceptOpen, setConceptOpen] = useState(true);
-  const [hintStep, setHintStep] = useState<0 | 1 | 2 | 3>(() => {
-    const startId =
-      initialSection === 'cases'
-        ? initialCaseId
-        : initialTrackFilter === 'all'
-          ? SKILL_DRILLS[0].id
-          : (SKILL_DRILLS.find((d) => d.track === initialTrackFilter)?.id ??
-            SKILL_DRILLS[0].id);
-    return openedHints[startId] ?? 0;
-  });
+  const [conceptOpen, setConceptOpen] = useState(false);
+  const [activePanel, setActivePanel] = useState<ActiveHintPanel>(0);
+  const [revealedInSession, setRevealedInSession] = useState<
+    Record<string, boolean>
+  >({});
   const [feedback, setFeedback] = useState<CoachFeedback | null>(null);
+  const [smartDiagnostics, setSmartDiagnostics] = useState<
+    SmartErrorDiagnostic[]
+  >([]);
+  const [repeatNotice, setRepeatNotice] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
 
   const activeCase =
@@ -87,30 +104,90 @@ export function WorkspaceOverlay({
   const activeItem = section === 'cases' ? activeCase : activeDrill;
   const currentKey = activeItem.id;
   const currentCode = drafts[currentKey] ?? activeItem.starterCode;
-  const highestSavedHint = openedHints[currentKey] ?? 0;
+  const attemptCount = wrongAttempts[currentKey] ?? 0;
+  const isCurrentNeedsReview = needsReviewIds.includes(currentKey);
+  const isSqlItem = section === 'cases' || activeDrill.language === 'SQL';
 
-  function selectItem(nextId: string) {
+  function selectItem() {
     setFeedback(null);
-    setHintStep(openedHints[nextId] ?? 0);
-    setConceptOpen(true);
+    setSmartDiagnostics([]);
+    setRepeatNotice(null);
+    setActivePanel(0);
+    setConceptOpen(false);
   }
 
-  function handleSelectHintStep(step: 1 | 2 | 3) {
-    if (hintStep === step) {
-      setHintStep(0);
+  function handleToggleHint(step: 1 | 2 | 3) {
+    if (attemptCount < step) return;
+    if (activePanel === step) {
+      setActivePanel(0);
       return;
     }
-    setHintStep(step);
+    setActivePanel(step);
     onRecordHint(currentKey, step);
   }
 
+  function handleToggleSolution() {
+    if (attemptCount < 3) return;
+    if (activePanel === 'solution') {
+      setActivePanel(0);
+      return;
+    }
+    setActivePanel('solution');
+    setRevealedInSession((prev) => ({...prev, [currentKey]: true}));
+    onMarkNeedsReview(currentKey);
+  }
+
   function handleRun() {
+    const normalized = currentCode.trim().replace(/\r\n/g, '\n');
+    setRepeatNotice(null);
+
+    if (!normalized) {
+      setSmartDiagnostics([]);
+      setFeedback({
+        passed: false,
+        headline: 'Editor is empty',
+        message:
+          'Write your query or code before running. Empty submissions do not count toward your attempt counter.',
+        matchedNotes: [],
+        missingNotes: [],
+      });
+      return;
+    }
+
     const coachResult = activeItem.coach(currentCode);
     setFeedback(coachResult);
+
     if (coachResult.passed) {
+      setSmartDiagnostics([]);
       if (section === 'cases') onSolveCase(activeCase.id);
       else onSolveDrill(activeDrill.id);
+
+      if (!revealedInSession[currentKey]) {
+        onClearNeedsReview(currentKey);
+      }
+      return;
     }
+
+    if (isSqlItem) {
+      setSmartDiagnostics(
+        analyzeSqlError(currentCode, {
+          itemId: currentKey,
+          knownColumns: activeItem.knownColumns,
+          expectedRowCount: activeItem.expectedRowCount,
+        }),
+      );
+    } else {
+      setSmartDiagnostics([]);
+    }
+
+    if (normalized === (lastAttempts[currentKey] ?? '')) {
+      setRepeatNotice(
+        'Same submission as your last attempt — modify your query before running again to count as a new try.',
+      );
+      return;
+    }
+
+    onRecordWrongAttempt(currentKey, normalized);
   }
 
   function loadSolutionIntoEditor() {
@@ -118,7 +195,11 @@ export function WorkspaceOverlay({
       ...prev,
       [currentKey]: activeItem.hintLadder.solution,
     }));
+    setRevealedInSession((prev) => ({...prev, [currentKey]: true}));
+    onMarkNeedsReview(currentKey);
     setFeedback(null);
+    setSmartDiagnostics([]);
+    setRepeatNotice(null);
   }
 
   return (
@@ -156,7 +237,7 @@ export function WorkspaceOverlay({
                 aria-selected={section === 'cases'}
                 onClick={() => {
                   setSection('cases');
-                  selectItem(activeCase.id);
+                  selectItem();
                 }}
                 className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                   section === 'cases'
@@ -172,7 +253,7 @@ export function WorkspaceOverlay({
                 aria-selected={section === 'drills'}
                 onClick={() => {
                   setSection('drills');
-                  selectItem(activeDrill.id);
+                  selectItem();
                 }}
                 className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                   section === 'drills'
@@ -201,9 +282,7 @@ export function WorkspaceOverlay({
               ? CASE_FILES.map((item) => {
                   const selected = item.id === activeCase.id;
                   const solved = solvedCaseIds.includes(item.id);
-                  const usedHintStep = openedHints[item.id] ?? 0;
-                  const needsReview =
-                    usedHintStep > 0 && (!solved || usedHintStep === 3);
+                  const needsReview = needsReviewIds.includes(item.id);
 
                   return (
                     <button
@@ -211,7 +290,7 @@ export function WorkspaceOverlay({
                       type="button"
                       onClick={() => {
                         setActiveCaseId(item.id);
-                        selectItem(item.id);
+                        selectItem();
                       }}
                       className={`flex w-full items-start justify-between gap-2 rounded-md border px-3 py-2.5 text-left text-[13px] transition-colors ${
                         selected
@@ -239,9 +318,7 @@ export function WorkspaceOverlay({
               : SKILL_DRILLS.map((drill) => {
                   const selected = drill.id === activeDrill.id;
                   const solved = solvedDrillIds.includes(drill.id);
-                  const usedHintStep = openedHints[drill.id] ?? 0;
-                  const needsReview =
-                    usedHintStep > 0 && (!solved || usedHintStep === 3);
+                  const needsReview = needsReviewIds.includes(drill.id);
 
                   return (
                     <button
@@ -249,7 +326,7 @@ export function WorkspaceOverlay({
                       type="button"
                       onClick={() => {
                         setActiveDrillId(drill.id);
-                        selectItem(drill.id);
+                        selectItem();
                       }}
                       className={`flex w-full items-start justify-between gap-2 rounded-md border px-3 py-2.5 text-left text-[13px] transition-colors ${
                         selected
@@ -299,8 +376,11 @@ export function WorkspaceOverlay({
                   type="button"
                   onClick={() => {
                     onResetProgress();
-                    setHintStep(0);
+                    setActivePanel(0);
+                    setRevealedInSession({});
                     setFeedback(null);
+                    setSmartDiagnostics([]);
+                    setRepeatNotice(null);
                     setDrafts({});
                     setConfirmReset(false);
                   }}
@@ -384,7 +464,7 @@ export function WorkspaceOverlay({
                 <span>Concept Guide: {activeItem.conceptGuide.title}</span>
               </div>
               <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[#64748B] dark:text-[#94A3B8]">
-                <span>{conceptOpen ? 'Hide' : 'Learn first'}</span>
+                <span>{conceptOpen ? 'Hide' : 'Show Concept Guide'}</span>
                 {conceptOpen ? (
                   <ChevronUp className="h-3.5 w-3.5" />
                 ) : (
@@ -463,6 +543,8 @@ export function WorkspaceOverlay({
                       [currentKey]: activeItem.starterCode,
                     }));
                     setFeedback(null);
+                    setSmartDiagnostics([]);
+                    setRepeatNotice(null);
                   }}
                   className="rounded-md border border-[#E2E8F0] px-4 py-2 text-xs font-medium text-[#475569] transition-colors hover:bg-[#FAF9F6] dark:border-[#1E293B] dark:text-[#94A3B8] dark:hover:bg-[#1E293B]/60 dark:hover:text-[#F8FAFC]"
                 >
@@ -506,8 +588,36 @@ export function WorkspaceOverlay({
                   <p className="mt-1 text-[13px] leading-relaxed text-[#475569] dark:text-[#CBD5E1]">
                     {feedback.message}
                   </p>
+                  {repeatNotice && (
+                    <p className="mt-2 font-mono text-[11px] text-[#B45309] dark:text-[#FBBF24]">
+                      {repeatNotice}
+                    </p>
+                  )}
                 </div>
               </div>
+
+              {!feedback.passed && smartDiagnostics.length > 0 && (
+                <div className="mt-4 space-y-2 border-t border-[#FDE68A]/80 pt-3.5 dark:border-[#78350F]/80">
+                  <p className="font-mono text-[10.5px] font-semibold uppercase tracking-wide text-[#92400E] dark:text-[#FBBF24]">
+                    Smart Error Feedback
+                  </p>
+                  <ul className="space-y-2">
+                    {smartDiagnostics.map((diag, idx) => (
+                      <li
+                        key={`${diag.kind}-${idx}`}
+                        className="rounded border border-[#FDE68A] bg-white px-3 py-2 text-xs dark:border-[#78350F] dark:bg-[#111827]"
+                      >
+                        <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                          {diag.label}
+                        </p>
+                        <p className="mt-0.5 leading-relaxed text-[#475569] dark:text-[#CBD5E1]">
+                          {diag.detail}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {(feedback.matchedNotes.length > 0 ||
                 feedback.missingNotes.length > 0) && (
@@ -585,13 +695,16 @@ export function WorkspaceOverlay({
             </div>
           )}
 
-          {/* 4. 3-Step Progressive Hint Ladder */}
+          {/* 4. 3-Try Attempt Gate + Progressive Hint Ladder */}
           <div className="border-t border-[#E2E8F0] pt-5 dark:border-[#1E293B]">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
                 <Lightbulb className="h-3.5 w-3.5 text-[#3B82F6]" strokeWidth={1.75} />
-                <span>Progressive Hint Ladder</span>
-                {highestSavedHint > 0 && (
+                <span>Hints &amp; Solution</span>
+                <span className="font-mono text-[11px] font-normal text-[#64748B] tabular-nums dark:text-[#94A3B8]">
+                  · {attemptCount} {attemptCount === 1 ? 'try' : 'tries'}
+                </span>
+                {isCurrentNeedsReview && (
                   <span className="font-mono text-[10.5px] font-normal text-[#B45309] dark:text-[#FBBF24]">
                     · Needs Review
                   </span>
@@ -600,33 +713,72 @@ export function WorkspaceOverlay({
 
               <div className="flex flex-wrap items-center gap-1.5">
                 {[
-                  {step: 1 as const, label: '1. Concept Clue'},
-                  {step: 2 as const, label: '2. Syntax Skeleton'},
-                  {step: 3 as const, label: '3. Reveal Solution'},
+                  {step: 1 as const, label: 'Hint 1'},
+                  {step: 2 as const, label: 'Hint 2'},
+                  {step: 3 as const, label: 'Hint 3'},
                 ].map((opt) => {
-                  const active = hintStep === opt.step;
+                  const unlocked = attemptCount >= opt.step;
+                  const active = activePanel === opt.step;
+                  const viewed = (openedHints[currentKey] ?? 0) >= opt.step;
                   return (
                     <button
                       key={opt.step}
                       type="button"
-                      onClick={() => handleSelectHintStep(opt.step)}
-                      className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                        active
-                          ? 'border-[#3B82F6] bg-[#EFF6FF] text-[#1D4ED8] dark:bg-[#172554]/50 dark:text-[#93C5FD]'
-                          : 'border-[#E2E8F0] bg-white text-[#475569] hover:border-[#0F172A]/40 hover:text-[#0F172A] dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#94A3B8] dark:hover:border-[#3B82F6]/50 dark:hover:text-[#F8FAFC]'
+                      disabled={!unlocked}
+                      onClick={() => handleToggleHint(opt.step)}
+                      title={
+                        unlocked
+                          ? undefined
+                          : `Submit ${opt.step} wrong ${opt.step === 1 ? 'attempt' : 'attempts'} to unlock ${opt.label}`
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        !unlocked
+                          ? 'cursor-not-allowed border-[#E2E8F0] bg-[#FAF9F6] text-[#94A3B8] dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#475569]'
+                          : active
+                            ? 'border-[#3B82F6] bg-[#EFF6FF] text-[#1D4ED8] dark:bg-[#172554]/50 dark:text-[#93C5FD]'
+                            : viewed
+                              ? 'border-[#BFDBFE] bg-white text-[#0F172A] hover:border-[#3B82F6] dark:border-[#1E3A8A] dark:bg-[#0B1120] dark:text-[#E2E8F0]'
+                              : 'border-[#E2E8F0] bg-white text-[#475569] hover:border-[#0F172A]/40 hover:text-[#0F172A] dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#94A3B8] dark:hover:border-[#3B82F6]/50 dark:hover:text-[#F8FAFC]'
                       }`}
                     >
-                      {opt.label}
+                      {!unlocked && <Lock className="h-3 w-3 shrink-0" />}
+                      <span>{opt.label}</span>
                     </button>
                   );
                 })}
+
+                <button
+                  type="button"
+                  disabled={attemptCount < 3}
+                  onClick={handleToggleSolution}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    attemptCount < 3
+                      ? 'cursor-not-allowed border-[#E2E8F0] bg-[#FAF9F6] text-[#94A3B8] tabular-nums dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#475569]'
+                      : activePanel === 'solution'
+                        ? 'border-[#B45309] bg-[#FFFBEB] text-[#92400E] dark:border-[#FBBF24]/60 dark:bg-[#451A03]/40 dark:text-[#FDE68A]'
+                        : 'border-[#E2E8F0] bg-white text-[#475569] hover:border-[#B45309]/50 hover:text-[#92400E] dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#94A3B8] dark:hover:border-[#FBBF24]/50 dark:hover:text-[#FBBF24]'
+                  }`}
+                >
+                  {attemptCount < 3 && <Lock className="h-3 w-3 shrink-0" />}
+                  <span>
+                    {attemptCount < 3
+                      ? `Reveal Solution (${Math.min(attemptCount, 3)}/3 tries)`
+                      : 'Reveal Solution'}
+                  </span>
+                </button>
               </div>
             </div>
 
-            {hintStep === 1 && (
+            {attemptCount === 0 && activePanel === 0 && (
+              <p className="mt-3 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                Submit your first attempt to unlock Hint 1.
+              </p>
+            )}
+
+            {activePanel === 1 && (
               <div className="mt-4 rounded-md border border-[#E2E8F0] bg-[#FAF9F6] px-4 py-3.5 dark:border-[#1E293B] dark:bg-[#0B1120]">
                 <p className="font-mono text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
-                  Step 1 · Concept Clue
+                  Hint 1 · Directional Nudge
                 </p>
                 <p className="mt-1 text-sm leading-relaxed text-[#0F172A] dark:text-[#E2E8F0]">
                   {activeItem.hintLadder.conceptClue}
@@ -634,10 +786,21 @@ export function WorkspaceOverlay({
               </div>
             )}
 
-            {hintStep === 2 && (
+            {activePanel === 2 && (
               <div className="mt-4 rounded-md border border-[#E2E8F0] bg-[#FAF9F6] px-4 py-3.5 dark:border-[#1E293B] dark:bg-[#0B1120]">
                 <p className="font-mono text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
-                  Step 2 · Fill in the blanks
+                  Hint 2 · Key Clause / Method
+                </p>
+                <p className="mt-1 text-sm leading-relaxed text-[#0F172A] dark:text-[#E2E8F0]">
+                  {activeItem.hintLadder.clauseHint}
+                </p>
+              </div>
+            )}
+
+            {activePanel === 3 && (
+              <div className="mt-4 rounded-md border border-[#E2E8F0] bg-[#FAF9F6] px-4 py-3.5 dark:border-[#1E293B] dark:bg-[#0B1120]">
+                <p className="font-mono text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
+                  Hint 3 · Structural Guidance
                 </p>
                 <pre className="mt-2 overflow-x-auto rounded border border-[#E2E8F0] bg-white px-3.5 py-3 font-mono text-[12.5px] leading-relaxed text-[#0F172A] dark:border-[#1E293B] dark:bg-[#111827] dark:text-[#E2E8F0]">
                   <code>{activeItem.hintLadder.skeleton}</code>
@@ -645,12 +808,14 @@ export function WorkspaceOverlay({
               </div>
             )}
 
-            {hintStep === 3 && (
-              <div className="mt-4 space-y-4 rounded-md border border-[#E2E8F0] bg-[#FAF9F6] px-4 py-4 dark:border-[#1E293B] dark:bg-[#0B1120]">
+            {activePanel === 'solution' && (
+              <div className="mt-4 space-y-4 rounded-md border border-[#FDE68A] bg-[#FFFBEB]/60 px-4 py-4 dark:border-[#78350F] dark:bg-[#451A03]/20">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-mono text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
-                    Step 3 · Solution &amp; Line-by-Line Walkthrough
-                  </p>
+                  <div>
+                    <p className="font-mono text-[11px] font-medium text-[#92400E] dark:text-[#FBBF24]">
+                      Solution &amp; Line-by-Line Walkthrough · Marked Needs Review
+                    </p>
+                  </div>
                   <button
                     type="button"
                     onClick={loadSolutionIntoEditor}

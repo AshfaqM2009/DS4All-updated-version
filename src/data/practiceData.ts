@@ -19,6 +19,7 @@ export interface WalkthroughStep {
 
 export interface HintLadder {
   conceptClue: string;
+  clauseHint: string;
   skeleton: string;
   solution: string;
   walkthrough: WalkthroughStep[];
@@ -52,6 +53,8 @@ export interface CaseFile {
   conceptGuide: ConceptGuide;
   hintLadder: HintLadder;
   coach: (code: string) => CoachFeedback;
+  knownColumns: string[];
+  expectedRowCount: number;
   resultHeaders: string[];
   resultRows: (string | number)[][];
   sampleSchemaRows: {
@@ -73,6 +76,8 @@ export interface SkillDrill {
   rowFlow: string;
   whyThisWorks: string;
   estimatedTime: string;
+  knownColumns: string[];
+  expectedRowCount: number;
   conceptGuide: ConceptGuide;
   hintLadder: HintLadder;
   coach: (code: string) => CoachFeedback;
@@ -124,15 +129,17 @@ ORDER BY failed_attempts DESC;`,
     whyThisWorks:
       'Filtering with WHERE removes successful logins and out-of-window noise before grouping, so HAVING COUNT(*) > 10 tests the exact failure count per account.',
     conceptGuide: {
-      title: 'WHERE vs. HAVING',
-      idea: 'WHERE filters individual rows before your database groups them together. HAVING filters the summary groups after functions like COUNT(*) have been calculated.',
-      blueprint: `SELECT account_id, COUNT(*) AS failed_attempts\nFROM access_logs\nWHERE status = 'FAILED'     -- filter raw rows first\nGROUP BY account_id         -- collapse rows into 1 bucket per account\nHAVING COUNT(*) > 10;       -- filter the grouped totals`,
+      title: 'Filtering Rows vs. Filtering Groups',
+      idea: 'One filter stage discards individual rows before grouping begins. A second filter stage runs after rows are summarized into groups so you can test aggregate counts or totals.',
+      blueprint: `SELECT customer_id, COUNT(*) AS order_count\nFROM orders\nWHERE order_state = 'CANCELLED'  -- filter raw rows first\nGROUP BY customer_id             -- collapse rows into 1 bucket per customer\nHAVING COUNT(*) > 5;             -- filter the grouped totals`,
       commonTrap:
-        'Putting COUNT(*) > 10 inside WHERE causes an error because individual rows have not been grouped or counted yet.',
+        'Putting an aggregate function like COUNT(*) inside the row-level filter causes an error because rows have not been grouped or counted yet.',
     },
     hintLadder: {
       conceptClue:
-        'Split the job into two filter stages: keep only failed rows inside the 03:00–03:15 window first, group those rows by account, then keep only groups with a count above 10.',
+        'Break the investigation into two separate filter stages: remove irrelevant rows before counting, then filter the summarized per-account totals.',
+      clauseHint:
+        'Use WHERE to filter individual events, GROUP BY to combine rows per account_id, and HAVING COUNT(*) to filter the grouped totals.',
       skeleton: `SELECT account_id, COUNT(*) AS failed_attempts\nFROM access_logs\nWHERE status = '___'\n  AND logged_at BETWEEN '03:00' AND '03:15'\nGROUP BY ___\nHAVING COUNT(*) > ___;`,
       solution: `SELECT account_id, COUNT(*) AS failed_attempts\nFROM access_logs\nWHERE status = 'FAILED'\n  AND logged_at BETWEEN '03:00' AND '03:15'\nGROUP BY account_id\nHAVING COUNT(*) > 10\nORDER BY failed_attempts DESC;`,
       walkthrough: [
@@ -198,6 +205,8 @@ ORDER BY failed_attempts DESC;`,
         missingNotes,
       };
     },
+    knownColumns: ['account_id', 'ip_addr', 'status', 'logged_at', 'failed_attempts', 'first_seen'],
+    expectedRowCount: 3,
     resultHeaders: ['account_id', 'failed_attempts', 'first_seen'],
     resultRows: [
       ['acct_4821', 47, '03:01:12'],
@@ -242,15 +251,17 @@ ORDER BY a.created_at ASC;`,
     whyThisWorks:
       'LEFT JOIN keeps every account even when no matching session exists, filling empty session columns with NULL so WHERE s.session_id IS NULL isolates ghost accounts.',
     conceptGuide: {
-      title: 'Finding Missing Matches with LEFT JOIN',
-      idea: 'An INNER JOIN hides rows that do not match on both tables. A LEFT JOIN keeps every row from the left table and puts NULL wherever the right table has no match.',
-      blueprint: `SELECT a.account_id\nFROM accounts a\nLEFT JOIN sessions s\n  ON a.account_id = s.account_id  -- keep all accounts, attach sessions\nWHERE s.session_id IS NULL;       -- keep only rows with NO session`,
+      title: 'Finding Missing Matches Between Tables',
+      idea: 'An inner join keeps only records present in both tables. A left join preserves every row from the left table and fills unmatched right-side columns with NULL so gaps become visible.',
+      blueprint: `SELECT c.customer_id\nFROM customers c\nLEFT JOIN invoices i\n  ON c.customer_id = i.customer_id  -- keep all customers, attach invoices\nWHERE i.invoice_id IS NULL;         -- keep only rows with NO match`,
       commonTrap:
-        'Using INNER JOIN instead of LEFT JOIN silently drops the exact inactive accounts you are trying to find.',
+        'Using an inner join silently drops the exact unmatched records you are trying to isolate.',
     },
     hintLadder: {
       conceptClue:
-        'Attach the sessions table in a way that preserves every account row, even if no session matches. Then filter for rows where the session side came back empty.',
+        'Preserve every row from the primary table even when no matching activity record exists, then keep only the rows whose attached side came back empty.',
+      clauseHint:
+        'Use LEFT JOIN with an ON condition matching account_id, then filter with WHERE ... IS NULL (never = NULL).',
       skeleton: `SELECT a.account_id, a.created_at\nFROM accounts a\nLEFT JOIN ___ s\n  ON a.account_id = s.___\nWHERE s.session_id IS ___;`,
       solution: `SELECT a.account_id, a.created_at\nFROM accounts a\nLEFT JOIN sessions s\n  ON a.account_id = s.account_id\nWHERE s.session_id IS NULL\nORDER BY a.created_at ASC;`,
       walkthrough: [
@@ -312,6 +323,8 @@ ORDER BY a.created_at ASC;`,
         missingNotes,
       };
     },
+    knownColumns: ['account_id', 'created_at', 'session_id'],
+    expectedRowCount: 4,
     resultHeaders: ['account_id', 'created_at'],
     resultRows: [
       ['acct_3012', '2026-01-08'],
@@ -358,15 +371,17 @@ ORDER BY total_usd DESC;`,
     whyThisWorks:
       'Grouping by both user_id and paid_on creates one bucket per person per calendar day, letting HAVING COUNT(*) > 1 spot retry duplicates instantly.',
     conceptGuide: {
-      title: 'Detecting Duplicates with Multi-Column GROUP BY',
-      idea: 'To spot duplicate events that happen on the same day, group by every column that defines a unique event. Any group with COUNT(*) greater than 1 occurred more than once.',
-      blueprint: `SELECT user_id, paid_on, COUNT(*) AS tx_count\nFROM payouts\nGROUP BY user_id, paid_on   -- 1 bucket per user per day\nHAVING COUNT(*) > 1;        -- keep only repeated buckets`,
+      title: 'Detecting Duplicates Across Multiple Columns',
+      idea: 'When an event should happen only once per entity per period, group by every column that defines uniqueness together. Any bucket holding more than one record is a repeat.',
+      blueprint: `SELECT student_id, class_date, COUNT(*) AS entries\nFROM enrollments\nGROUP BY student_id, class_date  -- 1 bucket per student per date\nHAVING COUNT(*) > 1;             -- keep only repeated buckets`,
       commonTrap:
-        'Grouping only by user_id mixes legitimate payouts from different dates together and triggers false duplicate alerts.',
+        'Grouping by only one column mixes legitimate events from different dates together and triggers false duplicate alerts.',
     },
     hintLadder: {
       conceptClue:
-        'Define uniqueness using two columns together—who got paid and on which date—then keep only combinations appearing more than once.',
+        'Think about which two columns together define a unique transfer, then keep only combinations appearing more than once.',
+      clauseHint:
+        'List both user_id and paid_on in GROUP BY, then apply HAVING COUNT(*) > 1.',
       skeleton: `SELECT user_id, paid_on, COUNT(*) AS tx_count\nFROM payouts\nGROUP BY ___, ___\nHAVING COUNT(*) > ___;`,
       solution: `SELECT user_id, paid_on, COUNT(*) AS tx_count, SUM(amount_usd) AS total_usd\nFROM payouts\nGROUP BY user_id, paid_on\nHAVING COUNT(*) > 1\nORDER BY total_usd DESC;`,
       walkthrough: [
@@ -420,6 +435,8 @@ ORDER BY total_usd DESC;`,
         missingNotes,
       };
     },
+    knownColumns: ['payout_id', 'user_id', 'amount_usd', 'paid_on', 'tx_count', 'total_usd'],
+    expectedRowCount: 2,
     resultHeaders: ['user_id', 'paid_on', 'tx_count', 'total_usd'],
     resultRows: [
       ['usr_882', '2026-03-11', 2, '$1,480.00'],
@@ -468,15 +485,17 @@ WHERE gap_sec > 60;`,
     whyThisWorks:
       'PARTITION BY node_id keeps each sensor timeline isolated while ORDER BY recorded_at lines up consecutive pings so LAG() fetches the true prior timestamp.',
     conceptGuide: {
-      title: 'Row-to-Row Comparisons with LAG()',
-      idea: 'LAG() lets you look back at the previous row without collapsing your table like GROUP BY does. Pairing it with PARTITION BY keeps each node timeline completely separate.',
-      blueprint: `LAG(recorded_at) OVER (\n  PARTITION BY node_id    -- splits data into per-node buckets\n  ORDER BY recorded_at    -- sorts timestamps oldest to newest\n) AS prev_ts`,
+      title: 'Comparing Consecutive Rows with Windows',
+      idea: 'Window functions look at neighboring rows without collapsing the table like grouping does. Partitioning keeps each entity timeline separate while ordering defines which row came right before.',
+      blueprint: `LAG(delivered_at) OVER (\n  PARTITION BY driver_id   -- reset lookback per entity\n  ORDER BY delivered_at    -- sort timeline oldest to newest\n) AS prev_delivery`,
       commonTrap:
-        'Omitting PARTITION BY node_id compares the first heartbeat of one server against the last heartbeat of a completely different server.',
+        'Omitting the partition clause compares the first row of one entity against the last row of a completely different entity.',
     },
     hintLadder: {
       conceptClue:
-        'Use a window function that reaches one row backward inside each sensor node timeline, ordered chronologically.',
+        'Reach one row backward inside each individual timeline sorted chronologically, then subtract to measure the elapsed interval.',
+      clauseHint:
+        'Use LAG() paired with OVER (PARTITION BY node_id ORDER BY recorded_at).',
       skeleton: `SELECT node_id, recorded_at,\n  recorded_at - LAG(___) OVER (\n    PARTITION BY ___\n    ORDER BY ___\n  ) AS gap_sec\nFROM telemetry_events;`,
       solution: `WITH gaps AS (\n  SELECT node_id, recorded_at,\n    recorded_at - LAG(recorded_at) OVER (\n      PARTITION BY node_id\n      ORDER BY recorded_at\n    ) AS gap_sec\n  FROM telemetry_events\n)\nSELECT node_id, recorded_at, gap_sec\nFROM gaps\nWHERE gap_sec > 60;`,
       walkthrough: [
@@ -538,6 +557,8 @@ WHERE gap_sec > 60;`,
         missingNotes,
       };
     },
+    knownColumns: ['node_id', 'recorded_at', 'latency_ms', 'gap_sec'],
+    expectedRowCount: 2,
     resultHeaders: ['node_id', 'recorded_at', 'gap_sec'],
     resultRows: [
       ['node_east_02', 1742080180, 145],
@@ -571,16 +592,20 @@ export const SKILL_DRILLS: SkillDrill[] = [
     whyThisWorks:
       'Combining predicates with AND ensures only rows passing both the status check and the timestamp cutoff survive.',
     estimatedTime: '2 min',
+    knownColumns: ['account_id', 'ip_addr', 'status', 'logged_at'],
+    expectedRowCount: 48,
     conceptGuide: {
-      title: 'Combining WHERE Conditions with AND',
-      idea: 'WHERE evaluates each row one at a time and keeps it only if the condition is true. Joining two conditions with AND requires both checks to pass simultaneously.',
-      blueprint: `SELECT *\nFROM access_logs\nWHERE status = 'FAILED'    -- exact text match in single quotes\n  AND logged_at >= '03:00'; -- second condition must also be true`,
+      title: 'Combining Row Conditions with AND',
+      idea: 'Row filters evaluate each record individually and keep it only when the expression is true. Chaining two checks with AND requires both rules to pass at the same time.',
+      blueprint: `SELECT *\nFROM shipments\nWHERE carrier_state = 'DELAYED'  -- exact text match in single quotes\n  AND shipped_at >= '09:00';     -- second condition must also hold`,
       commonTrap:
-        'Using double quotes or forgetting quotes around FAILED makes SQL treat it as a column name instead of a text value.',
+        'Using double quotes or omitting quotes around a text literal makes SQL interpret it as a column name instead of a string value.',
     },
     hintLadder: {
       conceptClue:
-        'Check two columns inside WHERE: status must equal the failure string, and logged_at must be at or after 03:00.',
+        'Apply two checks simultaneously inside your row filter: match the exact event outcome string and enforce the time cutoff.',
+      clauseHint:
+        'Combine both conditions in WHERE using AND, with single quotes around text values.',
       skeleton: `SELECT *\nFROM access_logs\nWHERE status = '___'\n  AND logged_at >= '___';`,
       solution: `SELECT *\nFROM access_logs\nWHERE status = 'FAILED'\n  AND logged_at >= '03:00';`,
       walkthrough: [
@@ -633,16 +658,20 @@ export const SKILL_DRILLS: SkillDrill[] = [
     whyThisWorks:
       'LEFT JOIN guarantees zero rows are lost from the left table (`accounts`), filling empty right-side columns with NULL.',
     estimatedTime: '3 min',
+    knownColumns: ['account_id', 'created_at', 'session_id'],
+    expectedRowCount: 42,
     conceptGuide: {
-      title: 'LEFT JOIN vs. INNER JOIN',
-      idea: 'INNER JOIN keeps only rows that match in both tables. LEFT JOIN keeps every row from the left table, even when the right table has no matching key.',
-      blueprint: `SELECT a.account_id, s.session_id\nFROM accounts a\nLEFT JOIN sessions s              -- keep every account\n  ON a.account_id = s.account_id; -- match on shared ID`,
+      title: 'Preserving Unmatched Left-Table Rows',
+      idea: 'An inner join discards records that lack a counterpart in the second table. A left join retains every record from the first table and inserts NULL whenever no match exists.',
+      blueprint: `SELECT e.emp_id, l.laptop_id\nFROM employees e\nLEFT JOIN laptops l         -- keep every employee row\n  ON e.emp_id = l.emp_id;   -- match on shared key`,
       commonTrap:
-        'Writing just JOIN defaults to INNER JOIN, which silently drops accounts that have no sessions.',
+        'Writing bare JOIN defaults to INNER JOIN, which silently removes unmatched rows from the output.',
     },
     hintLadder: {
       conceptClue:
-        'Explicitly ask for the join type that keeps all rows from the first (left) table.',
+        'Pick the join type that never drops rows from the table listed first in FROM, even when the second table has no matching entry.',
+      clauseHint:
+        'Use LEFT JOIN with an ON clause matching the shared identifier column.',
       skeleton: `SELECT a.account_id, s.session_id\nFROM accounts a\n___ JOIN sessions s\n  ON a.account_id = s.___;`,
       solution: `SELECT a.account_id, s.session_id\nFROM accounts a\nLEFT JOIN sessions s\n  ON a.account_id = s.account_id;`,
       walkthrough: [
@@ -697,16 +726,20 @@ export const SKILL_DRILLS: SkillDrill[] = [
     whyThisWorks:
       'GROUP BY rolls each user’s payout rows into one bucket so HAVING COUNT(*) > 1 can keep only multi-payout users.',
     estimatedTime: '3 min',
+    knownColumns: ['payout_id', 'user_id', 'amount_usd', 'paid_on', 'n'],
+    expectedRowCount: 2,
     conceptGuide: {
-      title: 'Counting Groups with GROUP BY + HAVING',
-      idea: 'GROUP BY merges rows sharing the same key into a single summary row. HAVING then filters those summary rows using aggregate checks like COUNT(*) > 1.',
-      blueprint: `SELECT user_id, COUNT(*) AS n\nFROM payouts\nGROUP BY user_id      -- 1 summary row per user\nHAVING COUNT(*) > 1;  -- filter after counting`,
+      title: 'Counting Groups and Filtering Totals',
+      idea: 'Grouping collapses rows sharing the same key into a single summary record. A post-group filter then evaluates aggregate checks like counts or sums on those buckets.',
+      blueprint: `SELECT store_id, COUNT(*) AS order_count\nFROM sales\nGROUP BY store_id       -- 1 summary row per store\nHAVING COUNT(*) > 20;   -- filter after counting`,
       commonTrap:
-        'Forgetting to list user_id in GROUP BY when it appears unaggregated inside SELECT.',
+        'Forgetting to list a non-aggregated SELECT column inside GROUP BY causes SQL to reject the query.',
     },
     hintLadder: {
       conceptClue:
-        'Group rows by user first, then apply a post-aggregation filter checking that the count exceeds 1.',
+        'Collapse rows sharing the same key first, then add a post-aggregation filter keeping only buckets with more than one row.',
+      clauseHint:
+        'Pair GROUP BY user_id with HAVING COUNT(*) > 1.',
       skeleton: `SELECT user_id, COUNT(*) AS n\nFROM payouts\nGROUP BY ___\nHAVING COUNT(*) > ___;`,
       solution: `SELECT user_id, COUNT(*) AS n\nFROM payouts\nGROUP BY user_id\nHAVING COUNT(*) > 1;`,
       walkthrough: [
@@ -759,16 +792,20 @@ export const SKILL_DRILLS: SkillDrill[] = [
     whyThisWorks:
       'Window functions calculate rankings across neighboring rows while keeping every individual account row intact.',
     estimatedTime: '4 min',
+    knownColumns: ['region', 'account_id', 'total_usd', 'rank_in_group'],
+    expectedRowCount: 24,
     conceptGuide: {
-      title: 'Ranking Without Collapsing Rows',
-      idea: 'RANK() assigns a position (1, 2, 3...) to every row inside its group while keeping all original columns intact. PARTITION BY resets the ranking back to 1 for each new region.',
-      blueprint: `RANK() OVER (\n  PARTITION BY region       -- restart rank per region\n  ORDER BY total_usd DESC   -- highest spend gets rank 1\n) AS rank_in_group`,
+      title: 'Ranking Rows Without Collapsing Them',
+      idea: 'Ranking window functions assign a position inside each group while keeping every original row intact. Partitioning resets the numbering back to 1 whenever a new group starts.',
+      blueprint: `RANK() OVER (\n  PARTITION BY department   -- restart rank per department\n  ORDER BY exam_score DESC  -- highest score gets rank 1\n) AS standing`,
       commonTrap:
-        'Using ASC (the default) instead of DESC puts the smallest spender at rank 1.',
+        'Leaving sort order at its ASC default assigns rank 1 to the lowest value instead of the highest.',
     },
     hintLadder: {
       conceptClue:
-        'Call RANK() followed by OVER, splitting buckets by region and sorting totals highest-to-lowest.',
+        'Compute a group-relative position for every row without reducing the row count, ordered from highest value to lowest.',
+      clauseHint:
+        'Use RANK() followed by OVER (PARTITION BY ... ORDER BY ... DESC).',
       skeleton: `SELECT region, account_id, total_usd,\n  RANK() OVER (\n    PARTITION BY ___\n    ORDER BY ___ DESC\n  ) AS rank_in_group\nFROM account_totals;`,
       solution: `SELECT region, account_id, total_usd,\n  RANK() OVER (\n    PARTITION BY region\n    ORDER BY total_usd DESC\n  ) AS rank_in_group\nFROM account_totals;`,
       walkthrough: [
@@ -826,16 +863,20 @@ export const SKILL_DRILLS: SkillDrill[] = [
     whyThisWorks:
       'Passing subset= targets only critical columns so harmless nulls in optional fields do not cause valid rows to be thrown away.',
     estimatedTime: '2 min',
+    knownColumns: ['account_id', 'amount'],
+    expectedRowCount: 486,
     conceptGuide: {
-      title: 'Dropping Null Rows Selectively',
-      idea: 'df.dropna() removes rows containing missing values (NaN or None). Adding subset=[...] ensures you only drop rows missing the specific columns your calculation needs.',
-      blueprint: `df = df.dropna(subset=['account_id', 'amount'])  # keep rows with both ID and amount`,
+      title: 'Dropping Missing Rows Selectively',
+      idea: 'In pandas, you can discard rows that contain missing values (NaN or None). Scoping the check to specific required columns protects valid rows that only have blank optional fields.',
+      blueprint: `records = records.dropna(subset=['email', 'country'])  # keep rows with both fields`,
       commonTrap:
-        'Calling df.dropna() with no subset argument drops rows even when an unrelated optional column is blank.',
+        'Dropping missing values across the entire DataFrame with no column subset removes rows even when an unrelated optional column is blank.',
     },
     hintLadder: {
       conceptClue:
-        'Use the pandas method that drops missing rows and assign the cleaned DataFrame back to df.',
+        'Remove incomplete rows by checking only the required columns and save the cleaned result back to the DataFrame variable.',
+      clauseHint:
+        'Call df.dropna(...) and pass a list of column names to the subset= parameter.',
       skeleton: `df = df.___(subset=['account_id', '___'])`,
       solution: `df = df.dropna(subset=['account_id', 'amount'])`,
       walkthrough: [
@@ -887,16 +928,20 @@ export const SKILL_DRILLS: SkillDrill[] = [
     whyThisWorks:
       'Using the column median fills gaps without letting one extreme latency spike pull every imputed value upward.',
     estimatedTime: '2 min',
+    knownColumns: ['latency_ms'],
+    expectedRowCount: 500,
     conceptGuide: {
-      title: 'Median Imputation with fillna()',
-      idea: 'fillna() replaces missing numeric cells with a value you choose instead of deleting the entire row. For skewed metrics like latency or price, the median stays safer than the mean against outliers.',
-      blueprint: `df['latency_ms'] = df['latency_ms'].fillna(\n    df['latency_ms'].median()  # middle value ignores extreme spikes\n)`,
+      title: 'Imputing Missing Numeric Values',
+      idea: 'Replacing missing numeric cells keeps every row available for analysis instead of deleting records. For skewed metrics, the middle value stays more resistant to extreme spikes than the average.',
+      blueprint: `orders_df['unit_price'] = orders_df['unit_price'].fillna(\n    orders_df['unit_price'].median()  # middle value resists outliers\n)`,
       commonTrap:
-        'Forgetting to assign the result back to df["latency_ms"] leaves the original column unchanged.',
+        'Forgetting to assign the returned Series back to the column leaves the original missing values unchanged.',
     },
     hintLadder: {
       conceptClue:
-        'Combine pandas fill-missing syntax with the column’s middle (50th percentile) statistic.',
+        'Replace empty cells inside the column with its 50th percentile value rather than its average, and assign the updated column back.',
+      clauseHint:
+        'Chain .fillna(...) on the column and pass the column’s .median() result inside.',
       skeleton: `df['latency_ms'] = df['latency_ms'].___(df['latency_ms'].___())`,
       solution: `df['latency_ms'] = df['latency_ms'].fillna(df['latency_ms'].median())`,
       walkthrough: [

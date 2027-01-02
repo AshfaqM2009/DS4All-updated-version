@@ -11,7 +11,9 @@ import {useTheme} from './hooks/useTheme';
 import {
   STORAGE_KEYS,
   readHintMap,
+  readNumberMap,
   readStringArray,
+  readStringMap,
   safeRemoveItem,
   safeSetItem,
 } from './lib/storage';
@@ -94,11 +96,17 @@ export default function App() {
   const [solvedCaseIds, setSolvedCaseIds] = useState<string[]>([]);
   const [solvedDrillIds, setSolvedDrillIds] = useState<string[]>([]);
   const [openedHints, setOpenedHints] = useState<Record<string, 1 | 2 | 3>>({});
+  const [wrongAttempts, setWrongAttempts] = useState<Record<string, number>>({});
+  const [lastAttempts, setLastAttempts] = useState<Record<string, string>>({});
+  const [needsReviewIds, setNeedsReviewIds] = useState<string[]>([]);
 
   useEffect(() => {
     setSolvedCaseIds(readStringArray(STORAGE_KEYS.solvedCases));
     setSolvedDrillIds(readStringArray(STORAGE_KEYS.solvedDrills));
     setOpenedHints(readHintMap(STORAGE_KEYS.openedHints));
+    setWrongAttempts(readNumberMap(STORAGE_KEYS.wrongAttempts));
+    setLastAttempts(readStringMap(STORAGE_KEYS.lastAttempts));
+    setNeedsReviewIds(readStringArray(STORAGE_KEYS.needsReview));
   }, []);
 
   function handleSolveCase(caseId: string) {
@@ -129,13 +137,50 @@ export default function App() {
     });
   }
 
+  function handleRecordWrongAttempt(itemId: string, normalizedCode: string) {
+    setWrongAttempts((prev) => {
+      const next = {...prev, [itemId]: (prev[itemId] ?? 0) + 1};
+      safeSetItem(STORAGE_KEYS.wrongAttempts, JSON.stringify(next));
+      return next;
+    });
+    setLastAttempts((prev) => {
+      const next = {...prev, [itemId]: normalizedCode};
+      safeSetItem(STORAGE_KEYS.lastAttempts, JSON.stringify(next));
+      return next;
+    });
+  }
+
+  function handleMarkNeedsReview(itemId: string) {
+    setNeedsReviewIds((prev) => {
+      if (prev.includes(itemId)) return prev;
+      const next = [...prev, itemId];
+      safeSetItem(STORAGE_KEYS.needsReview, JSON.stringify(next));
+      return next;
+    });
+  }
+
+  function handleClearNeedsReview(itemId: string) {
+    setNeedsReviewIds((prev) => {
+      if (!prev.includes(itemId)) return prev;
+      const next = prev.filter((id) => id !== itemId);
+      safeSetItem(STORAGE_KEYS.needsReview, JSON.stringify(next));
+      return next;
+    });
+  }
+
   function handleResetProgress() {
     safeRemoveItem(STORAGE_KEYS.solvedCases);
     safeRemoveItem(STORAGE_KEYS.solvedDrills);
     safeRemoveItem(STORAGE_KEYS.openedHints);
+    safeRemoveItem(STORAGE_KEYS.wrongAttempts);
+    safeRemoveItem(STORAGE_KEYS.lastAttempts);
+    safeRemoveItem(STORAGE_KEYS.needsReview);
     setSolvedCaseIds([]);
     setSolvedDrillIds([]);
     setOpenedHints({});
+    setWrongAttempts({});
+    setLastAttempts({});
+    setNeedsReviewIds([]);
   }
 
   function openWorkspace(
@@ -159,11 +204,17 @@ export default function App() {
         solvedCaseIds={solvedCaseIds}
         solvedDrillIds={solvedDrillIds}
         openedHints={openedHints}
+        wrongAttempts={wrongAttempts}
+        lastAttempts={lastAttempts}
+        needsReviewIds={needsReviewIds}
         theme={theme}
         onToggleTheme={toggleTheme}
         onSolveCase={handleSolveCase}
         onSolveDrill={handleSolveDrill}
         onRecordHint={handleRecordHint}
+        onRecordWrongAttempt={handleRecordWrongAttempt}
+        onMarkNeedsReview={handleMarkNeedsReview}
+        onClearNeedsReview={handleClearNeedsReview}
         onResetProgress={handleResetProgress}
         onClose={() => setWorkspaceOpen(false)}
       />
